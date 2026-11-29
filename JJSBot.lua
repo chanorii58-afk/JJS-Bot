@@ -1,0 +1,2248 @@
+--[[
+	JJS Sparring AI v3  -  private-server sparring partner (executor script, phone friendly)
+
+	WHY v2 DID NOTHING ON MOBILE
+	  v2 pressed fake keyboard keys / mouse clicks. A phone has no keyboard and JJS' on-screen buttons are
+	  touch buttons, so nothing got pressed - and nothing got recorded either (taps are not key presses).
+
+	WHAT v3 DOES INSTEAD
+	  * When you tap a button, JJS fires a RemoteEvent (the ones you saw in Cobalt: BlockService.RE.Activated,
+	    MovementService.RE.Dash, <Move>Service.RE.Activated ...).
+	  * While RECORDING, a hook on FireServer remembers each of those calls: the remote and its arguments
+	    (target, Moveset item, "Back" ...). Hold buttons (Activated/Deactivated) keep their hold time.
+	  * When the AI FIGHTS it fires the same remotes at its own target, using the timing, combos and reactions
+	    it learned from you (same brain as v2).
+	  * "Replay: Touch" (experimental) taps the screen spot where you pressed instead of firing the remote.
+
+	HOW TO USE (phone)
+	  1. Record tab -> Recording ON, then fight a dummy/player with your normal on-screen buttons.
+	     The Log tab prints "Learned move: ..." for every button it hears.
+	  2. Record tab -> Save profile.
+	  3. Fight tab -> AI Fighter ON.
+	  No recording yet?  Record tab -> "Add known moves" (from your Cobalt logs) -> "Test-fire my moves".
+
+	CHARACTERS : "Characters you played" = what the AI can play as. Detected from game attributes, your
+	             Moveset folder, or your moveset animations, or set by hand (Target tab).
+	             "Foes it knows" = enemy characters / NPC types it has fought and their dangerous moves.
+
+	HOTKEYS (PC only) : RightCtrl = AI on/off      RightShift = hide/show panel
+	GUI : drag the title bar, drag the corner grip to resize, scroll inside each tab, "-" collapses it.
+]]
+
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local VIM
+pcall(function() VIM = game:GetService("VirtualInputManager") end)
+local LP = Players.LocalPlayer
+local genv = (getgenv and getgenv()) or _G
+
+if genv.JJS_AI_UNLOAD then pcall(genv.JJS_AI_UNLOAD) end
+
+----------------------------------------------------------------------
+-- config / constants
+----------------------------------------------------------------------
+local IS_MOBILE = UIS.TouchEnabled and not UIS.KeyboardEnabled
+local TICK = 0.12          -- recorder + bot decision rate (must match)
+local COMBO_GAP = 0.65     -- max seconds between presses to count as a combo
+local FIGHT_RANGE = 60     -- studs: enemy this close = "in a fight" (recorder)
+local CROWD_RANGE = 15     -- studs: enemies this close count as a crowd
+local DIR = "JJS_AI"
+
+local cfg = {
+	aggr = 5, reaction = 180, humanize = 25, explore = 5, learnRate = 20, learn = true,
+	target = "",            -- comma list of name filters, blank = anything
+	fightPlayers = true, fightNpcs = true,
+	targetMode = 1,         -- 1 nearest, 2 lowest hp, 3 threat
+	acquire = 200,          -- studs: ignore targets farther than this
+	charName = "",          -- manual "my character" (blank = auto detect)
+	playAs = "",            -- which character's data the AI uses (blank = auto)
+	camLock = false, autosave = true, profile = "main",
+	source = IS_MOBILE and "remote" or "keys", -- what the recorder listens to: remote events | keys + mouse
+	replay = "remote",      -- how learned remote moves are played: remote | touch
+	ignore = "camera,update,debug,teleport", -- never record remotes whose name contains one of these
+}
+local MODES = { "Nearest", "Lowest HP", "Threat" }
+
+----------------------------------------------------------------------
+-- brain (everything that gets saved)
+----------------------------------------------------------------------
+local function newMind()
+	return {
+		fights = 0, wins = 0, losses = 0, samples = 0, lastUsed = 0,
+		range = { sum = 0, n = 0 },
+		actions = {}, -- [act] = {n, holdSum, holdN, gaps = {}, distSum, distN}
+		policy = {},  -- [stateKey] = { none = n, [act] = n }
+		moves = {},   -- [stateKey] = { toward/away/left/right/hold = n }
+		combos = {},  -- ["m1>m1>Two"] = count
+		trans = {},   -- [prev][next] = {n, gap}
+		mult = {},    -- learned multipliers [stateKey][act]
+		anims = {},   -- own action animation ids (character fingerprint)
+		animNames = {},
+		rem = {},     -- [act] = { p = remote path, n = argc, a = arg templates, rel = release remote, tap = {x, y} }
+	}
+end
+
+local function newFoe()
+	return { encounters = 0, lastSeen = 0, opp = {} } -- opp[animId] = {name, seen, hit}
+end
+
+local function newBrain()
+	return { version = 3, minds = {}, foes = {} }
+end
+
+local function normMind(d)
+	local m = newMind()
+	for k, v in pairs(m) do
+		if type(d[k]) == type(v) then m[k] = d[k] end
+	end
+	return m
+end
+
+local function normFoe(d)
+	local f = newFoe()
+	for k, v in pairs(f) do
+		if type(d[k]) == type(v) then f[k] = d[k] end
+	end
+	return f
+end
+
+local function normalizeBrain(d)
+	local b = newBrain()
+	if type(d.minds) == "table" then
+		for n, md in pairs(d.minds) do
+			if type(md) == "table" then b.minds[n] = normMind(md) end
+		end
+		if type(d.foes) == "table" then
+			for n, fd in pairs(d.foes) do
+				if type(fd) == "table" then b.foes[n] = normFoe(fd) end
+			end
+		end
+	elseif type(d.policy) == "table" then -- v1 profile -> one "Unknown" character
+		b.minds.Unknown = normMind(d)
+		if type(d.opp) == "table" then b.foes.Unknown = normFoe({ opp = d.opp }) end
+	end
+	return b
+end
+
+local Brain = newBrain()
+
+local function getMind(name, create)
+	local m = Brain.minds[name]
+	if not m and create then
+		m = newMind()
+		Brain.minds[name] = m
+	end
+	return m
+end
+
+local function getFoe(name)
+	local f = Brain.foes[name]
+	if not f then
+		f = newFoe()
+		Brain.foes[name] = f
+	end
+	return f
+end
+
+----------------------------------------------------------------------
+-- small utils
+----------------------------------------------------------------------
+local conns = {}
+local function conn(c) conns[#conns + 1] = c return c end
+
+local logLines = {}
+local function log(msg)
+	logLines[#logLines + 1] = os.date("%H:%M:%S") .. "  " .. tostring(msg)
+	if #logLines > 60 then table.remove(logLines, 1) end
+end
+
+local function clamp(x, a, b) return math.max(a, math.min(b, x)) end
+
+local function tsum(t)
+	local s = 0
+	for _, v in pairs(t) do s = s + v end
+	return s
+end
+
+local function countKeys(t)
+	local c = 0
+	for _ in pairs(t) do c = c + 1 end
+	return c
+end
+
+local function bump(t, k1, k2, n)
+	local r = t[k1]
+	if not r then r = {} t[k1] = r end
+	r[k2] = (r[k2] or 0) + (n or 1)
+end
+
+local function jitter(x)
+	local h = cfg.humanize / 100
+	return x * (1 + (math.random() * 2 - 1) * h)
+end
+
+local function sortedKeys(t, score)
+	local arr = {}
+	for k, v in pairs(t) do arr[#arr + 1] = { k, score(v) } end
+	table.sort(arr, function(a, b) return a[2] > b[2] end)
+	return arr
+end
+
+local function getAct(m, act)
+	local s = m.actions[act]
+	if not s then
+		s = { n = 0, holdSum = 0, holdN = 0, gaps = {}, distSum = 0, distN = 0 }
+		m.actions[act] = s
+	end
+	return s
+end
+
+local function cdOf(m, act)
+	local s = m.actions[act]
+	if not s or #s.gaps < 3 then return 0.3 end
+	local g = {}
+	for i, v in ipairs(s.gaps) do g[i] = v end
+	table.sort(g)
+	return math.min(g[math.max(1, math.ceil(#g * 0.2))], 15)
+end
+
+local function holdOf(m, act)
+	local s = m.actions[act]
+	if s and s.holdN > 0 then return clamp(s.holdSum / s.holdN, 0.04, 2.5) end
+	return 0.06
+end
+
+-- forget everything learned about one action (used when a remote turns out to be noise)
+local function purgeAct(m, act)
+	m.actions[act], m.rem[act], m.trans[act] = nil, nil, nil
+	for _, t in pairs(m.trans) do t[act] = nil end
+	for _, t in pairs(m.policy) do t[act] = nil end
+	for _, t in pairs(m.mult) do t[act] = nil end
+	local needle = ">" .. act .. ">"
+	for k in pairs(m.combos) do
+		if (">" .. k .. ">"):find(needle, 1, true) then m.combos[k] = nil end
+	end
+end
+
+----------------------------------------------------------------------
+-- world reading: animations, targets (players + NPCs), characters
+----------------------------------------------------------------------
+local ACTION_PRI = {
+	[Enum.AnimationPriority.Action] = true,
+	[Enum.AnimationPriority.Action2] = true,
+	[Enum.AnimationPriority.Action3] = true,
+	[Enum.AnimationPriority.Action4] = true,
+}
+
+-- returns (animId, animName) of a currently playing attack-like animation
+local function scanAnim(hum)
+	local animator = hum:FindFirstChildOfClass("Animator")
+	if not animator then return nil end
+	for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do
+		if ACTION_PRI[tr.Priority] and not tr.Looped and tr.WeightCurrent > 0.1 and tr.Length < 8 then
+			local id = tr.Animation and tr.Animation.AnimationId or ""
+			local digits = id:match("(%d+)%s*$")
+			return digits and digits:sub(-7) or tr.Name, tr.Name
+		end
+	end
+	return nil
+end
+
+-- NPC / dummy tracking (every Humanoid that isn't a player character)
+local npcHums = {}
+task.spawn(function()
+	local n = 0
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("Humanoid") then npcHums[d] = true end
+		n = n + 1
+		if n % 3000 == 0 then task.wait() end
+	end
+end)
+conn(workspace.DescendantAdded:Connect(function(d)
+	if d:IsA("Humanoid") then npcHums[d] = true end
+end))
+
+local function parseNames(s)
+	local t = {}
+	for tok in tostring(s):gmatch("[^,]+") do
+		tok = tok:match("^%s*(.-)%s*$"):lower()
+		if tok ~= "" then t[#t + 1] = tok end
+	end
+	return t
+end
+
+local function matchTokens(tokens, a, b)
+	local la, lb = a:lower(), b and b:lower() or ""
+	for _, tok in ipairs(tokens) do
+		if la:find(tok, 1, true) or lb:find(tok, 1, true) then return true end
+	end
+	return false
+end
+
+local function listTargets(maxD)
+	local me = LP.Character
+	local mr = me and me:FindFirstChild("HumanoidRootPart")
+	if not mr then return {} end
+	local tokens = parseNames(cfg.target)
+	local out = {}
+	local function consider(model, hum, player)
+		if model == me or hum.Health <= 0 then return end
+		local r = model:FindFirstChild("HumanoidRootPart")
+		if not r then return end
+		local name = player and player.Name or model.Name
+		if #tokens > 0 and not matchTokens(tokens, name, player and player.DisplayName) then return end
+		local d = (r.Position - mr.Position).Magnitude
+		if d <= maxD then
+			out[#out + 1] = { ch = model, hum = hum, root = r, dist = d, player = player, name = name }
+		end
+	end
+	if cfg.fightPlayers then
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LP and p.Character then
+				local h = p.Character:FindFirstChildOfClass("Humanoid")
+				if h then consider(p.Character, h, p) end
+			end
+		end
+	end
+	if cfg.fightNpcs then
+		for h in pairs(npcHums) do
+			if not h:IsDescendantOf(workspace) then
+				npcHums[h] = nil
+			else
+				local model = h.Parent
+				if model and model:IsA("Model") and not Players:GetPlayerFromCharacter(model) then
+					consider(model, h, nil)
+				end
+			end
+		end
+	end
+	table.sort(out, function(a, b) return a.dist < b.dist end)
+	return out
+end
+
+local tcache = { t = -1, list = {} }
+local function getTargets()
+	local now = os.clock()
+	if now - tcache.t >= 0.1 then
+		tcache.list = listTargets(math.max(cfg.acquire, FIGHT_RANGE))
+		tcache.t = now
+	end
+	return tcache.list
+end
+
+local function countNear(list, d)
+	local c = 0
+	for _, e in ipairs(list) do
+		if e.dist <= d then c = c + 1 end
+	end
+	return c
+end
+
+-- character identification --------------------------------------------------
+local idc = setmetatable({}, { __mode = "k" }) -- [model] = {anims, name, src, t}
+local CHAR_KEYS = { "character", "char", "moveset", "class", "hero", "style", "fighter", "selected" }
+
+local function observe(model, id)
+	local r = idc[model]
+	if not r then r = { anims = {}, t = -99 } idc[model] = r end
+	r.anims[id] = true
+end
+
+local function scanFor(inst)
+	if not inst then return nil end
+	for k, v in pairs(inst:GetAttributes()) do
+		if type(v) == "string" and v ~= "" then
+			local lk = k:lower()
+			for _, p in ipairs(CHAR_KEYS) do
+				if lk:find(p, 1, true) then return v end
+			end
+		end
+	end
+	for _, c in ipairs(inst:GetChildren()) do
+		if c:IsA("StringValue") and c.Value ~= "" then
+			local lk = c.Name:lower()
+			for _, p in ipairs(CHAR_KEYS) do
+				if lk:find(p, 1, true) then return c.Value end
+			end
+		end
+	end
+	return nil
+end
+
+local function detectByName(player, model)
+	local n = scanFor(player) or scanFor(model)
+	if n then return n end
+	if player then
+		for _, nm in ipairs({ "leaderstats", "Data", "Stats", "PlayerData", "Settings" }) do
+			local f = player:FindFirstChild(nm)
+			if f then
+				n = scanFor(f)
+				if n then return n end
+			end
+		end
+	end
+	return nil
+end
+
+-- JJS keeps every skill of the character in Character.Moveset -> that list identifies the character
+local function movesetName(model)
+	local ms = model:FindFirstChild("Moveset")
+	if not ms then return nil end
+	local names = {}
+	for _, c in ipairs(ms:GetChildren()) do names[#names + 1] = c.Name end
+	if #names == 0 then return nil end
+	table.sort(names)
+	local s = table.concat(names, "+")
+	if #s > 40 then s = s:sub(1, 40) .. "~" .. #names end
+	return s
+end
+
+-- match observed animation ids against known characters' movesets
+local function fingerprint(animSet)
+	local best, bestScore = nil, 0
+	for name, m in pairs(Brain.minds) do
+		local s = 0
+		for id in pairs(animSet) do
+			if m.anims[id] then
+				local owners = 0
+				for _, mm in pairs(Brain.minds) do
+					if mm.anims[id] then owners = owners + 1 end
+				end
+				s = s + 1 / owners
+			end
+		end
+		if s > bestScore then best, bestScore = name, s end
+	end
+	if best and bestScore >= 1.5 then return best end
+	return nil
+end
+
+local function identify(model, player)
+	if not model then return "Unknown" end
+	local r = idc[model]
+	if not r then r = { anims = {}, t = -99 } idc[model] = r end
+	local now = os.clock()
+	if r.name and (r.src == "attr" or r.src == "moveset") then return r.name end
+	if r.name and now - r.t < 3 then return r.name end
+	r.t = now
+	local n = detectByName(player, model)
+	if n then r.name, r.src = n, "attr" return n end
+	local ms = movesetName(model)
+	if ms then r.name, r.src = ms, "moveset" return ms end
+	if not player then
+		r.name, r.src = model.Name, "npc"
+		return r.name
+	end
+	local fp = fingerprint(r.anims)
+	if fp then r.name, r.src = fp, "anim" return fp end
+	r.name = r.name or "Unknown"
+	r.src = r.src or "none"
+	return r.name
+end
+
+local function entityChar(e) return identify(e.ch, e.player) end
+
+local myChar = { name = "Unknown", src = "none" }
+local function refreshMyChar()
+	if cfg.charName ~= "" then
+		myChar.name, myChar.src = cfg.charName, "manual"
+		return
+	end
+	local ch = LP.Character
+	if not ch then return end
+	myChar.name = identify(ch, LP)
+	local r = idc[ch]
+	myChar.src = r and r.src or "none"
+end
+
+local foeSeen = setmetatable({}, { __mode = "k" })
+local function noteFoe(e)
+	if foeSeen[e.ch] then return end
+	foeSeen[e.ch] = true
+	local f = getFoe(entityChar(e))
+	f.encounters = f.encounters + 1
+	f.lastSeen = os.time()
+end
+
+----------------------------------------------------------------------
+-- fight state
+----------------------------------------------------------------------
+local function readState(meChar, enChar)
+	local mh = meChar:FindFirstChildOfClass("Humanoid")
+	local eh = enChar:FindFirstChildOfClass("Humanoid")
+	local mr = meChar:FindFirstChild("HumanoidRootPart")
+	local er = enChar:FindFirstChild("HumanoidRootPart")
+	if not (mh and eh and mr and er) then return nil end
+	local d = er.Position - mr.Position
+	local flat = Vector3.new(d.X, 0, d.Z)
+	local st = {
+		mh = mh, eh = eh, mr = mr, er = er, flat = flat, dist = flat.Magnitude,
+		myHp = mh.Health / math.max(mh.MaxHealth, 1),
+		enHp = eh.Health / math.max(eh.MaxHealth, 1),
+		es = "idle", crowd = 0,
+	}
+	if math.abs(er.AssemblyLinearVelocity.Y) > 18 then st.es = "air" end
+	local id, nm = scanAnim(eh)
+	if id then
+		st.es, st.anim, st.animName = "atk", id, nm
+		observe(enChar, id)
+	end
+	return st
+end
+
+-- returns coarse (with crowd tag), fine (adds enemy animation), base (no crowd tag)
+local function makeKeys(st, es, anim)
+	local d = st.dist
+	local db = (d <= 7 and "c") or (d <= 16 and "m") or (d <= 35 and "f") or "x"
+	local diff = st.myHp - st.enHp
+	local hb = (diff > 0.2 and "lead") or (diff < -0.2 and "trail") or "even"
+	local base = db .. "|" .. es .. "|" .. hb
+	local coarse = (st.crowd >= 2) and (base .. "|g") or base
+	local fine = (es == "atk" and anim) and (coarse .. "|" .. anim) or nil
+	return coarse, fine, base
+end
+
+-- learns which enemy moves hurt, per enemy character
+local oppTrack = { active = false, anim = nil, t = 0, my = 1, hit = false, o = nil }
+local function trackOpponent(st, now)
+	local wasAtk = oppTrack.active
+	oppTrack.active = (st.es == "atk")
+	if oppTrack.active and st.anim and (not wasAtk or oppTrack.anim ~= st.anim) then
+		oppTrack.anim, oppTrack.t, oppTrack.my, oppTrack.hit = st.anim, now, st.myHp, false
+		local foe = getFoe(st.entity and entityChar(st.entity) or "Unknown")
+		local o = foe.opp[st.anim]
+		if not o then o = { name = st.animName or "?", seen = 0, hit = 0 } foe.opp[st.anim] = o end
+		o.seen = o.seen + 1
+		oppTrack.o = o
+	end
+	if oppTrack.o and not oppTrack.hit and now - oppTrack.t < 0.9 and st.myHp < oppTrack.my - 0.015 then
+		oppTrack.hit = true
+		oppTrack.o.hit = oppTrack.o.hit + 1
+	end
+end
+
+----------------------------------------------------------------------
+-- REMOTE LAYER: turn the game's remote calls into saved "moves" and fire them again later
+----------------------------------------------------------------------
+local selfFire = false -- true while THIS script fires remotes (so the recorder hook ignores them)
+
+local function pathOf(inst) -- names from the top-level service down to inst
+	local t, cur = {}, inst
+	while cur and cur ~= game do
+		table.insert(t, 1, cur.Name)
+		cur = cur.Parent
+	end
+	return t
+end
+
+local function relNames(inst, base) -- names from base (excluded) down to inst
+	local t, cur = {}, inst
+	while cur and cur ~= base do
+		table.insert(t, 1, cur.Name)
+		cur = cur.Parent
+	end
+	return t
+end
+
+local function walkNames(base, names)
+	local cur = base
+	for _, n in ipairs(names) do
+		if not cur then return nil end
+		cur = cur:FindFirstChild(n)
+	end
+	return cur
+end
+
+local function resolvePath(names)
+	local first = names[1]
+	if not first then return nil end
+	local root
+	pcall(function() root = game:GetService(first) end)
+	if not root then root = game:FindFirstChild(first) end
+	return walkNames(root, { table.unpack(names, 2) })
+end
+
+local function charOf(inst) -- the character model (has a Humanoid) that inst belongs to
+	local cur = inst
+	while cur and cur ~= workspace and cur ~= game do
+		if cur:IsA("Model") and cur:FindFirstChildOfClass("Humanoid") then return cur end
+		cur = cur.Parent
+	end
+	return nil
+end
+
+local function timeKind(n) -- numbers that are really "the time right now"
+	if n < 1e6 then return nil end
+	local ok, st = pcall(function() return workspace:GetServerTimeNow() end)
+	if ok and st and math.abs(n - st) < 5 then return "server" end
+	if math.abs(n - tick()) < 5 then return "tick" end
+	return nil
+end
+
+-- one remote argument -> plain saveable data
+local function encodeArg(v, depth)
+	depth = depth or 0
+	local tv = typeof(v)
+	if v == nil then return { t = "nil" } end
+	if tv == "boolean" or tv == "string" then return { t = "v", v = v } end
+	if tv == "number" then
+		if v ~= v or v == math.huge or v == -math.huge then return { t = "nil" } end
+		local k = timeKind(v)
+		if k then return { t = "now", k = k } end
+		return { t = "v", v = v }
+	end
+	if tv == "Instance" then
+		local me = LP.Character
+		if me and (v == me or v:IsDescendantOf(me)) then return { t = "mine", p = relNames(v, me) } end
+		local ch = charOf(v)
+		if ch then return { t = "foe", p = relNames(v, ch) } end
+		return { t = "path", p = pathOf(v) }
+	end
+	if tv == "Vector3" then return { t = "aim" } end
+	if tv == "CFrame" then return { t = "aimcf" } end
+	if tv == "EnumItem" then return { t = "enum", e = tostring(v) } end
+	if tv == "table" and depth < 2 then
+		local out = {}
+		for k, x in pairs(v) do
+			local tk = type(k)
+			if (tk ~= "string" and tk ~= "number") or #out >= 24 then return { t = "bad" } end
+			out[#out + 1] = { k = k, a = encodeArg(x, depth + 1) }
+		end
+		return { t = "tbl", v = out }
+	end
+	return { t = "bad" }
+end
+
+-- saved data -> real argument. ctx.foe = the character we are fighting, ctx.aim = its position
+local function decodeArg(a, ctx)
+	local t = a.t
+	if t == "v" then return a.v end
+	if t == "mine" then return walkNames(LP.Character, a.p or {}) end
+	if t == "foe" then return walkNames(ctx.foe, a.p or {}) end
+	if t == "path" then return resolvePath(a.p or {}) end
+	if t == "now" then
+		if a.k == "server" then return workspace:GetServerTimeNow() end
+		return tick()
+	end
+	if t == "aim" then return ctx.aim end
+	if t == "aimcf" then
+		if ctx.aim then return CFrame.new(ctx.aim) end
+		return nil
+	end
+	if t == "enum" then
+		local en, item = tostring(a.e):match("^Enum%.(%w+)%.(%w+)$")
+		if en and item then
+			local ok, v = pcall(function() return Enum[en][item] end)
+			if ok then return v end
+		end
+		return nil
+	end
+	if t == "tbl" then
+		local out = {}
+		for _, kv in ipairs(a.v or {}) do out[kv.k] = decodeArg(kv.a, ctx) end
+		return out
+	end
+	return nil
+end
+
+local function buildArgs(def, foe)
+	local ctx = { foe = foe }
+	if foe then
+		local root = foe:FindFirstChild("HumanoidRootPart")
+		if root then ctx.aim = root.Position end
+	end
+	local list = def.a or {}
+	local n = def.n or #list
+	local out = { n = n }
+	for i = 1, n do
+		local a = list[i]
+		if a then out[i] = decodeArg(a, ctx) end
+	end
+	return out
+end
+
+-- readable name for a remote: ...Services.BlockService.RE.Activated -> "Block.Activated"
+local function shortName(path)
+	local n = #path
+	local remote = path[n] or "?"
+	local svc = path[n - 1] or ""
+	if (svc == "RE" or svc == "RF" or svc == "Remotes" or svc == "Events") and path[n - 2] and path[n - 2] ~= "ReplicatedStorage" then
+		svc = path[n - 2]
+	end
+	svc = tostring(svc)
+	svc = (svc:gsub("Service$", ""))
+	svc = (svc:gsub("Controller$", ""))
+	return svc .. "." .. remote
+end
+
+-- boolean / short text / tiny number arguments tell variants apart: Dash("Back") vs Dash("Front")
+local function sigOf(args, n)
+	local parts = {}
+	for i = 1, n do
+		local a = args[i]
+		if a and a.t == "v" then
+			local v = a.v
+			local tv = type(v)
+			if tv == "boolean" then
+				parts[#parts + 1] = tostring(v)
+			elseif tv == "string" and #v <= 14 then
+				parts[#parts + 1] = v
+			elseif tv == "number" and v % 1 == 0 and v >= 0 and v <= 9 then
+				parts[#parts + 1] = tostring(v)
+			end
+		end
+	end
+	if #parts == 0 then return "" end
+	return "(" .. table.concat(parts, ",") .. ")"
+end
+
+local function makeKey(path, args, n)
+	return shortName(path) .. sigOf(args, n)
+end
+
+local rinst = setmetatable({}, { __mode = "k" }) -- [def] = remote instance (never saved)
+
+-- fire a saved remote move. foe = character model of the current target (or nil)
+local function fireDef(def, foe)
+	if not def or not def.p then return false, "no remote saved" end
+	if def.bad then return false, "has arguments I can't copy" end
+	local r = rinst[def]
+	if not (r and r.Parent) then
+		r = resolvePath(def.p)
+		rinst[def] = r
+	end
+	if not r then return false, "remote not found: " .. tostring(def.p[#def.p]) end
+	local args = buildArgs(def, foe)
+	selfFire = true
+	local ok, err = pcall(function() r:FireServer(table.unpack(args, 1, args.n)) end)
+	selfFire = false
+	return ok, err
+end
+
+-- touch replay (experimental): tap the screen spot learned while you pressed the button
+local function tapXY(def)
+	local tp = def and def.tap
+	local cam = workspace.CurrentCamera
+	if not (tp and cam) then return nil end
+	local vs = cam.ViewportSize
+	return tp.x * vs.X, tp.y * vs.Y
+end
+
+local function touchDown(def, id)
+	if not VIM then return false, "no VirtualInputManager" end
+	local x, y = tapXY(def)
+	if not x then return false, "no screen spot learned" end
+	return pcall(function() VIM:SendTouchEvent(id, 0, x, y) end)
+end
+
+local function touchUp(def, id)
+	if not VIM then return end
+	local x, y = tapXY(def)
+	if not x then return end
+	pcall(function() VIM:SendTouchEvent(id, 2, x, y) end)
+end
+
+----------------------------------------------------------------------
+-- RECORDER
+----------------------------------------------------------------------
+local SKIP = {
+	W = 1, A = 1, S = 1, D = 1, Tab = 1, Escape = 1, Slash = 1, Return = 1, Backquote = 1,
+	RightControl = 1, RightShift = 1, Unknown = 1, Up = 1, Down = 1, Left = 1, Right = 1,
+}
+
+local function inputToAction(i)
+	local t = i.UserInputType
+	if t == Enum.UserInputType.MouseButton1 then return "m1" end
+	if t == Enum.UserInputType.MouseButton2 then return "m2" end
+	if t == Enum.UserInputType.Keyboard then
+		local n = i.KeyCode.Name
+		if not SKIP[n] then return n end
+	end
+	return nil
+end
+
+local rec = {
+	on = false, acc = 0, events = 0, downAt = {}, lastPress = {}, prevAct = nil, prevT = 0,
+	chain = {}, pendingActs = {}, fighting = false, counted = false, lastSeen = 0,
+	lastEnHp = 1, saveAcc = 0, dirty = false,
+	downAct = {},     -- [press remote path] = {act, t}  (pairs Activated with Deactivated)
+	lastTouch = nil,  -- {x, y, t} of the newest finger-down (to learn where the buttons are)
+}
+local rq = {} -- remote calls heard by the hook, waiting to be processed
+
+local function recMind() return getMind(myChar.name, true) end
+
+local function commitChain()
+	if #rec.chain >= 2 then
+		local m = recMind()
+		local k = table.concat(rec.chain, ">")
+		m.combos[k] = (m.combos[k] or 0) + 1
+	end
+	rec.chain = {}
+end
+
+local function recordPress(act, now)
+	local m = recMind()
+	local s = getAct(m, act)
+	s.n = s.n + 1
+	local lastT = rec.lastPress[act]
+	if lastT then
+		local g = now - lastT
+		if g > 0.25 and g < 40 then
+			s.gaps[#s.gaps + 1] = g
+			if #s.gaps > 24 then table.remove(s.gaps, 1) end
+		end
+	end
+	rec.lastPress[act] = now
+
+	local en = getTargets()[1]
+	if en and en.dist <= FIGHT_RANGE then
+		s.distSum = s.distSum + en.dist
+		s.distN = s.distN + 1
+	end
+
+	if rec.prevAct and (now - rec.prevT) <= COMBO_GAP then
+		local tr = m.trans[rec.prevAct]
+		if not tr then tr = {} m.trans[rec.prevAct] = tr end
+		local e = tr[act]
+		if not e then e = { n = 0, gap = 0 } tr[act] = e end
+		e.n = e.n + 1
+		e.gap = e.gap + (now - rec.prevT)
+		rec.chain[#rec.chain + 1] = act
+		if #rec.chain >= 8 then commitChain() end
+	else
+		commitChain()
+		rec.chain = { act }
+	end
+	rec.prevAct, rec.prevT = act, now
+	rec.pendingActs[#rec.pendingActs + 1] = act
+	rec.events = rec.events + 1
+	rec.dirty = true
+end
+
+local function recorderTick(now)
+	if now - rec.prevT > COMBO_GAP and #rec.chain > 0 then commitChain() end
+	local acts = rec.pendingActs
+	rec.pendingActs = {}
+
+	local me = LP.Character
+	local mh = me and me:FindFirstChildOfClass("Humanoid")
+	if not mh then return end
+	local m = recMind()
+	m.lastUsed = os.time()
+
+	if mh.Health <= 0 then
+		if rec.fighting and not rec.counted then m.losses = m.losses + 1 rec.counted = true end
+		return
+	end
+
+	-- own moveset fingerprint (helps identify the character later)
+	local aid, anm = scanAnim(mh)
+	if aid then
+		m.anims[aid] = (m.anims[aid] or 0) + 1
+		m.animNames[aid] = anm
+		observe(me, aid)
+	end
+
+	local list = getTargets()
+	local en = list[1]
+	if not en or en.dist > FIGHT_RANGE then
+		if rec.fighting and not rec.counted and rec.lastEnHp < 0.2 then
+			m.wins = m.wins + 1
+			rec.counted = true
+		end
+		if rec.fighting and now - rec.lastSeen > 5 then rec.fighting = false end
+		return
+	end
+
+	local st = readState(me, en.ch)
+	if not st then return end
+	st.entity = en
+	st.crowd = countNear(list, CROWD_RANGE)
+	rec.lastSeen, rec.lastEnHp = now, st.enHp
+	if not rec.fighting then
+		rec.fighting, rec.counted = true, false
+		m.fights = m.fights + 1
+		log("Fight detected - recording as " .. myChar.name)
+	end
+	noteFoe(en)
+	trackOpponent(st, now)
+
+	local coarse, fine, base = makeKeys(st, st.es, st.anim)
+	if #acts == 0 then acts = { "none" } end
+	for _, a in ipairs(acts) do
+		bump(m.policy, coarse, a)
+		if base ~= coarse then bump(m.policy, base, a) end
+		if fine then bump(m.policy, fine, a) end
+	end
+
+	-- movement habit relative to the enemy
+	local vel = st.mr.AssemblyLinearVelocity
+	local v = Vector3.new(vel.X, 0, vel.Z)
+	local intent = "hold"
+	if v.Magnitude > 3 and st.flat.Magnitude > 0.1 then
+		local f = st.flat.Unit
+		local r = f:Cross(Vector3.yAxis)
+		local along, side = v:Dot(f), v:Dot(r)
+		if math.abs(along) >= math.abs(side) then
+			intent = along > 0 and "toward" or "away"
+		else
+			intent = side > 0 and "right" or "left"
+		end
+	end
+	bump(m.moves, coarse, intent)
+	if base ~= coarse then bump(m.moves, base, intent) end
+
+	m.samples = m.samples + 1
+	if st.dist <= 35 then
+		m.range.sum = m.range.sum + st.dist
+		m.range.n = m.range.n + 1
+	end
+	rec.dirty = true
+end
+
+----------------------------------------------------------------------
+-- RECORDER (remote events): hook FireServer, then turn each call into a move
+----------------------------------------------------------------------
+local HOOK = genv.JJS_AI_HOOK
+local hookState = "not installed"
+if HOOK and HOOK.ok then
+	hookState = "ok"
+elseif hookmetamethod and getnamecallmethod then
+	local ok, err = pcall(function()
+		local H = { ok = true }
+		local wrap = newcclosure or function(f) return f end
+		local old
+		old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+			local fn = H.fn
+			if fn and getnamecallmethod() == "FireServer" then
+				pcall(fn, self, ...)
+				if setnamecallmethod then setnamecallmethod("FireServer") end
+			end
+			return old(self, ...)
+		end))
+		HOOK = H
+		genv.JJS_AI_HOOK = H
+	end)
+	hookState = ok and "ok" or ("failed: " .. tostring(err))
+else
+	hookState = "missing (executor has no hookmetamethod)"
+end
+
+if HOOK and HOOK.ok then
+	-- runs inside the hook: keep it tiny, no method calls on instances, just queue the call
+	HOOK.fn = function(self, ...)
+		if selfFire or not rec.on or cfg.source ~= "remote" then return end
+		if typeof(self) ~= "Instance" then return end
+		local cn = self.ClassName
+		if cn ~= "RemoteEvent" and cn ~= "UnreliableRemoteEvent" then return end
+		if checkcaller and checkcaller() then return end
+		if #rq < 300 then rq[#rq + 1] = { r = self, t = os.clock(), a = table.pack(...) } end
+	end
+end
+
+local rcache = setmetatable({}, { __mode = "k" }) -- [remote] = {path, short, pkey, ok}
+local rate, mute = {}, {}
+local ignTokens = { src = nil, list = {} }
+
+local function isIgnored(short)
+	if ignTokens.src ~= cfg.ignore then
+		ignTokens.src, ignTokens.list = cfg.ignore, parseNames(cfg.ignore)
+	end
+	local l = short:lower()
+	for _, tok in ipairs(ignTokens.list) do
+		if l:find(tok, 1, true) then return true end
+	end
+	return false
+end
+
+local function remoteInfo(remote)
+	local ri = rcache[remote]
+	if ri and ri.ign == cfg.ignore then return ri end
+	if not ri then
+		ri = {}
+		if remote:IsDescendantOf(game) then
+			ri.path = pathOf(remote)
+			ri.short = shortName(ri.path)
+			ri.pkey = table.concat(ri.path, "/")
+		end
+		rcache[remote] = ri
+	end
+	ri.ign = cfg.ignore
+	ri.ok = ri.path ~= nil and not isIgnored(ri.short)
+	return ri
+end
+
+local function ingestRemote(item)
+	local remote, now, a = item.r, item.t, item.a
+	local ri = remoteInfo(remote)
+	if not ri.ok or mute[ri.pkey] then return end
+	local m = recMind()
+
+	-- remotes that fire many times a second (camera, position updates ...) are noise, not buttons
+	local r = rate[ri.pkey]
+	if not r or now - r.t0 > 1 then
+		r = { t0 = now, n = 0 }
+		rate[ri.pkey] = r
+	end
+	r.n = r.n + 1
+	if r.n >= 8 then
+		mute[ri.pkey] = true
+		for act, def in pairs(m.rem) do
+			if def.p and table.concat(def.p, "/") == ri.pkey then purgeAct(m, act) end
+		end
+		log("Muted noisy remote: " .. ri.short)
+		return
+	end
+
+	local n = a.n
+	-- "...Deactivated" = the finger was lifted: remember the release call and the hold time
+	local base = remote.Name:match("^(.-)Deactivated$")
+	if base then
+		local ppath = {}
+		for i, v in ipairs(ri.path) do ppath[i] = v end
+		ppath[#ppath] = base .. "Activated"
+		local pkey = table.concat(ppath, "/")
+		local d = rec.downAct[pkey]
+		if d and m.rem[d.act] then
+			local relArgs = {}
+			for i = 1, n do relArgs[i] = encodeArg(a[i]) end
+			m.rem[d.act].rel = { p = ri.path, n = n, a = relArgs }
+			local h = now - d.t
+			if h > 0 and h < 8 then
+				local s = getAct(m, d.act)
+				s.holdSum, s.holdN = s.holdSum + h, s.holdN + 1
+			end
+			rec.downAct[pkey] = nil
+		end
+		return
+	end
+
+	local defArgs, bad = {}, false
+	for i = 1, n do
+		defArgs[i] = encodeArg(a[i])
+		if defArgs[i].t == "bad" then bad = true end
+	end
+	local act = makeKey(ri.path, defArgs, n)
+	local baseAct, k = act, 1
+	while m.rem[act] and m.rem[act].p and table.concat(m.rem[act].p, "/") ~= ri.pkey do
+		k = k + 1
+		act = baseAct .. "#" .. k
+	end
+	local def = m.rem[act]
+	if not def then
+		def = {}
+		m.rem[act] = def
+		log("Learned move: " .. act)
+	end
+	def.p, def.n, def.a = ri.path, n, defArgs
+	def.bad = bad or nil
+
+	-- where was the finger? (used by Replay: Touch)
+	local lt, cam = rec.lastTouch, workspace.CurrentCamera
+	if lt and cam and now - lt.t < 0.4 then
+		local vs = cam.ViewportSize
+		if vs.X > 0 and vs.Y > 0 then def.tap = { x = lt.x / vs.X, y = lt.y / vs.Y } end
+	end
+
+	rec.downAct[ri.pkey] = { act = act, t = now }
+	recordPress(act, now)
+end
+
+----------------------------------------------------------------------
+-- BOT
+----------------------------------------------------------------------
+local function keyDown(name) pcall(function() if VIM then VIM:SendKeyEvent(true, Enum.KeyCode[name], false, game) end end) end
+local function keyUp(name) pcall(function() if VIM then VIM:SendKeyEvent(false, Enum.KeyCode[name], false, game) end end) end
+local function mouse(btn, down)
+	pcall(function()
+		if not VIM then return end
+		local p = UIS:GetMouseLocation()
+		VIM:SendMouseButtonEvent(p.X, p.Y, btn, down, game, 0)
+	end)
+end
+
+local bot = {
+	on = false, pending = {}, held = {}, info = {}, lastFire = {}, intent = "hold", intentAt = 0,
+	nextAct = nil, nextAt = 0, depth = 0, atkSince = nil, reactDelay = 0.18,
+	nextDecideAt = 0, fired = 0, lastAct = "-", lastActT = 0, prevKeys = nil,
+	prevMyHp = 1, status = "off", st = nil, view = nil, lastKeys = nil, lastErr = "",
+	target = nil, retargetAt = 0, mind = nil, mindName = "-", mindNote = nil, mindAt = -99,
+	crowd = 0, touchN = 0, failMsg = "", testing = false,
+}
+
+-- let go of an action (end of a hold)
+local function release(act)
+	local info = bot.info[act]
+	bot.info[act] = nil
+	local kind = info and info.kind or "key"
+	if kind == "remote" then
+		if info.def.rel then fireDef(info.def.rel, info.foe) end
+	elseif kind == "touch" then
+		touchUp(info.def, info.id)
+	elseif act == "m1" then
+		mouse(0, false)
+	elseif act == "m2" then
+		mouse(1, false)
+	else
+		keyUp(act)
+	end
+end
+
+local function releaseAll()
+	local list = {}
+	for act in pairs(bot.held) do list[#list + 1] = act end
+	for _, act in ipairs(list) do release(act) end
+	bot.held, bot.info = {}, {}
+end
+
+local function noteFail(act, why)
+	local msg = act .. ": " .. tostring(why)
+	if msg ~= bot.failMsg then
+		bot.failMsg = msg
+		log("could not play " .. msg)
+	end
+end
+
+-- press an action: a learned remote move (fire the remote / tap the screen) or a plain key / mouse button
+local function pressAction(m, act, hold)
+	local token = {}
+	bot.held[act] = token
+	local okAll, why = true, nil
+	local def = m.rem[act]
+	if def then
+		local foe = bot.target and bot.target.ch or nil
+		local done = false
+		if cfg.replay == "touch" and def.tap then
+			bot.touchN = bot.touchN + 1
+			local id = 40 + bot.touchN % 6
+			if touchDown(def, id) then
+				bot.info[act] = { kind = "touch", def = def, id = id }
+				done = true
+			end
+		end
+		if not done then
+			bot.info[act] = { kind = "remote", def = def, foe = foe }
+			okAll, why = fireDef(def, foe)
+			if not okAll then noteFail(act, why) end
+		end
+	else
+		bot.info[act] = { kind = "key" }
+		if act == "m1" then mouse(0, true) elseif act == "m2" then mouse(1, true) else keyDown(act) end
+	end
+	task.delay(clamp(hold, 0.03, 2.5), function()
+		if bot.held[act] == token then
+			release(act)
+			bot.held[act] = nil
+		end
+	end)
+	return okAll, why
+end
+
+local function ready(m, act, now)
+	if bot.held[act] then return false end
+	return now - (bot.lastFire[act] or -99) >= cdOf(m, act) * 0.95
+end
+
+local function scaleMult(m, key, act, factor)
+	if not key then return end
+	local t = m.mult[key]
+	if not t then t = {} m.mult[key] = t end
+	t[act] = clamp((t[act] or 1) * factor, 0.25, 4)
+end
+
+local function scaleKeys(m, c, f, b, act, factor)
+	scaleMult(m, c, act, factor)
+	scaleMult(m, f, act, factor)
+	if b ~= c then scaleMult(m, b, act, factor) end
+end
+
+local function learn(p, st)
+	if not cfg.learn then return end
+	local gain = p.en - st.enHp
+	local loss = p.my - st.myHp
+	local r = clamp((gain - loss) * 5, -1, 1)
+	if p.atk and loss <= 0.01 then r = math.max(r, 0.12) end -- survived an attack
+	scaleKeys(p.m, p.c, p.f, p.b, p.act, 1 + (cfg.learnRate / 100) * r)
+end
+
+local function evaluatePending(st, now)
+	local i = 1
+	while i <= #bot.pending do
+		local p = bot.pending[i]
+		if now - p.t >= 0.9 then
+			learn(p, st)
+			table.remove(bot.pending, i)
+		else
+			i = i + 1
+		end
+	end
+end
+
+-- which character's data the AI plays with
+local function resolveBotMind()
+	local want = cfg.playAs ~= "" and cfg.playAs or myChar.name
+	local m = Brain.minds[want]
+	if m and (m.samples > 0 or countKeys(m.rem) > 0) then return m, want, nil end
+	local best, bn, bs = nil, nil, -1
+	for n, mm in pairs(Brain.minds) do
+		if mm.samples > bs then best, bn, bs = mm, n, mm.samples end
+	end
+	if best then return best, bn, "no data for " .. want .. ", using " .. bn end
+	return nil, "-", nil
+end
+
+local function scheduleNext(m, act, now)
+	bot.nextAct = nil
+	if bot.depth >= 6 then bot.depth = 0 return end
+	local tr, s = m.trans[act], m.actions[act]
+	if not tr or not s or s.n == 0 then bot.depth = 0 return end
+	local tot = 0
+	for _, e in pairs(tr) do tot = tot + e.n end
+	if math.random() > math.min(0.92, tot / s.n) then bot.depth = 0 return end
+	local r = math.random() * tot
+	local pick, gap
+	for a, e in pairs(tr) do
+		r = r - e.n
+		if r <= 0 then pick, gap = a, e.gap / e.n break end
+	end
+	if not pick then bot.depth = 0 return end
+	bot.nextAct = pick
+	bot.nextAt = now + jitter(gap)
+	bot.depth = bot.depth + 1
+end
+
+local function fire(m, act, st, coarse, fine, base, now)
+	if not ready(m, act, now) then
+		bot.nextAct, bot.depth = nil, 0
+		return false
+	end
+	bot.lastFire[act] = now
+	bot.lastAct, bot.lastActT = act, now
+	bot.fired = bot.fired + 1
+	pressAction(m, act, jitter(holdOf(m, act)))
+	bot.pending[#bot.pending + 1] = {
+		m = m, act = act, c = coarse, f = fine, b = base, t = now,
+		my = st.myHp, en = st.enHp, atk = (st.es == "atk"),
+	}
+	scheduleNext(m, act, now)
+	return true
+end
+
+local function buildWeights(m, coarse, fine, base, now)
+	local cands = {}
+	if fine then cands[#cands + 1] = { fine, 4 } end
+	cands[#cands + 1] = { coarse, 3 }
+	if base ~= coarse then cands[#cands + 1] = { base, 3 } end
+	local tbl, key
+	for _, c in ipairs(cands) do
+		local t = m.policy[c[1]]
+		if t and tsum(t) >= c[2] then tbl, key = t, c[1] break end
+	end
+	local agg = (cfg.aggr - 5) / 5
+	local list, total = {}, 0
+	if tbl then
+		local mm = m.mult[key]
+		for a, n in pairs(tbl) do
+			local w = n * ((mm and mm[a]) or 1)
+			if a == "none" then
+				w = w * (1 - 0.6 * agg)
+			elseif not ready(m, a, now) then
+				w = 0
+			end
+			if w > 0 then list[#list + 1] = { a, w } total = total + w end
+		end
+	else
+		-- no data for this situation: mostly wait, sprinkle in known skills when close
+		list[1] = { "none", 0.85 }
+		total = 0.85
+		local tp = 0
+		for _, s in pairs(m.actions) do tp = tp + s.n end
+		if tp > 0 and coarse:sub(1, 1) ~= "x" then
+			for a, s in pairs(m.actions) do
+				if ready(m, a, now) then
+					local w = 0.15 * s.n / tp
+					list[#list + 1] = { a, w }
+					total = total + w
+				end
+			end
+		end
+	end
+	return list, total
+end
+
+local function sample(list, total)
+	if total <= 0 then return nil end
+	local r = math.random() * total
+	for _, e in ipairs(list) do
+		r = r - e[2]
+		if r <= 0 then return e[1] end
+	end
+	return list[#list] and list[#list][1] or nil
+end
+
+local function randomReady(m, now)
+	local pool = {}
+	for a, s in pairs(m.actions) do
+		if s.n >= 2 and ready(m, a, now) then pool[#pool + 1] = a end
+	end
+	if #pool == 0 then return nil end
+	return pool[math.random(1, #pool)]
+end
+
+-- view = primary target state, or the state of a nearby enemy that is attacking us
+local function decide(m, view, now)
+	local es, anim = view.es, view.anim
+	if es == "atk" then
+		if not bot.atkSince then
+			bot.atkSince = now
+			bot.reactDelay = jitter(cfg.reaction / 1000)
+		end
+		if now - bot.atkSince < bot.reactDelay then es, anim = "idle", nil end
+	else
+		bot.atkSince = nil
+	end
+	local coarse, fine, base = makeKeys(view, es, anim)
+	bot.lastKeys = { coarse, fine, base }
+
+	evaluatePending(view, now)
+
+	-- got hit while doing nothing -> idling in this spot is less attractive
+	if bot.prevKeys and cfg.learn and view.myHp < bot.prevMyHp - 0.02 and (now - bot.lastActT) > 0.7 then
+		local pk = bot.prevKeys
+		scaleKeys(m, pk[1], pk[2], pk[3], "none", 1 - (cfg.learnRate / 100) * 0.5)
+	end
+	bot.prevMyHp = view.myHp
+
+	-- continue a combo that is already in flight
+	if bot.nextAct then
+		if now >= bot.nextAt then
+			local a = bot.nextAct
+			bot.nextAct = nil
+			fire(m, a, view, coarse, fine, base, now)
+		end
+		return
+	end
+
+	if now < bot.nextDecideAt then return end
+	bot.nextDecideAt = now + TICK
+
+	local act
+	if cfg.explore > 0 and view.dist <= 16 and math.random() < (cfg.explore / 100) * 0.2 then
+		act = randomReady(m, now)
+	end
+	if not act then
+		local list, total = buildWeights(m, coarse, fine, base, now)
+		act = sample(list, total)
+	end
+	bot.prevKeys = { coarse, fine, base }
+	if act and act ~= "none" then
+		bot.depth = 0
+		fire(m, act, view, coarse, fine, base, now)
+	end
+end
+
+local function pickIntent(m, st, now)
+	if now < bot.intentAt then return end
+	bot.intentAt = now + jitter(0.3)
+	if st.dist > 35 then bot.intent = "toward" return end
+	local k = bot.lastKeys
+	local tbl = k and m.moves[k[1]]
+	if (not tbl or tsum(tbl) < 5) and k then tbl = m.moves[k[3]] end
+	if not tbl or tsum(tbl) < 5 then
+		bot.intent = (st.dist > 7) and "toward" or "hold"
+		return
+	end
+	local agg = (cfg.aggr - 5) / 5
+	local w = {
+		toward = (tbl.toward or 0) * (1 + 0.5 * agg),
+		away = (tbl.away or 0) * (1 - 0.4 * agg),
+		left = tbl.left or 0, right = tbl.right or 0, hold = tbl.hold or 0,
+	}
+	local total = 0
+	for _, v in pairs(w) do total = total + v end
+	local r = math.random() * total
+	for key, v in pairs(w) do
+		r = r - v
+		if r <= 0 then bot.intent = key break end
+	end
+	if bot.intent == "toward" and st.dist < 3 then bot.intent = "hold" end
+end
+
+local function applyMove(m, st, now)
+	pickIntent(m, st, now)
+	if st.flat.Magnitude < 0.1 then return end
+	local f = st.flat.Unit
+	local r = f:Cross(Vector3.yAxis)
+	local d = Vector3.zero
+	local it = bot.intent
+	if it == "toward" then d = f
+	elseif it == "away" then d = -f
+	elseif it == "left" then d = -r
+	elseif it == "right" then d = r end
+	st.mh:Move(d, false)
+end
+
+-- picks the primary target out of every player / NPC in range, with hysteresis
+local function chooseTarget(list, now)
+	local cur, curValid = bot.target, false
+	if cur then
+		for _, e in ipairs(list) do
+			if e.ch == cur.ch then cur, curValid = e, true break end
+		end
+	end
+	if curValid and now < bot.retargetAt and cur.dist <= cfg.acquire then
+		bot.target = cur
+		return cur
+	end
+	bot.retargetAt = now + 0.6
+	local best, bs, n = nil, nil, 0
+	for _, e in ipairs(list) do
+		if e.dist > cfg.acquire then break end
+		n = n + 1
+		local s
+		if cfg.targetMode == 2 then
+			s = (e.hum.Health / math.max(e.hum.MaxHealth, 1)) * 40 + e.dist * 0.5
+		elseif cfg.targetMode == 3 then
+			s = e.dist - (((n <= 5) and scanAnim(e.hum)) and 10 or 0)
+		else
+			s = e.dist
+		end
+		e.score = s
+		if not bs or s < bs then best, bs = e, s end
+	end
+	if best and curValid and best ~= cur and cur.score and not (best.score < cur.score - 4) then
+		best = cur
+	end
+	bot.target = best
+	return best
+end
+
+local function copyView(st, s2, e)
+	local v = {}
+	for k, val in pairs(st) do v[k] = val end
+	v.es, v.anim, v.animName, v.dist, v.entity = s2.es, s2.anim, s2.animName, s2.dist, e
+	return v
+end
+
+local function botStep(dt, now)
+	local me = LP.Character
+	local mh = me and me:FindFirstChildOfClass("Humanoid")
+	local mr = me and me:FindFirstChild("HumanoidRootPart")
+	if not (mh and mr) or mh.Health <= 0 then
+		bot.status, bot.st, bot.view, bot.nextAct = "waiting for respawn", nil, nil, nil
+		return
+	end
+	mh.AutoRotate = false
+
+	if now - bot.mindAt > 0.5 then
+		bot.mindAt = now
+		local m, name, note = resolveBotMind()
+		if name ~= bot.mindName then
+			bot.pending, bot.nextAct = {}, nil
+			if note then log("Character: " .. note) end
+		end
+		bot.mind, bot.mindName, bot.mindNote = m, name, note
+	end
+	local m = bot.mind
+	if not m then
+		bot.status = "no profile - record, or press 'Add known moves'"
+		mh:Move(Vector3.zero, false)
+		return
+	end
+
+	local list = getTargets()
+	local primary = chooseTarget(list, now)
+	if not primary then
+		bot.status, bot.st, bot.view, bot.target = "no target", nil, nil, nil
+		mh:Move(Vector3.zero, false)
+		return
+	end
+	local st = readState(me, primary.ch)
+	if not st then bot.status = "target loading" return end
+	st.entity = primary
+	st.crowd = countNear(list, CROWD_RANGE)
+	noteFoe(primary)
+
+	-- react to another enemy that is attacking us even if it isn't the primary target
+	local view = st
+	if st.es ~= "atk" then
+		local checked = 0
+		for _, e in ipairs(list) do
+			if e ~= primary and e.dist <= 14 then
+				checked = checked + 1
+				local s2 = readState(me, e.ch)
+				if s2 and s2.es == "atk" then
+					view = copyView(st, s2, e)
+					break
+				end
+				if checked >= 4 then break end
+			end
+		end
+	end
+
+	bot.st, bot.view, bot.status = st, view, "fighting"
+	trackOpponent(view, now)
+
+	if st.flat.Magnitude > 0.5 then
+		local look = CFrame.new(mr.Position, mr.Position + Vector3.new(st.flat.X, 0, st.flat.Z))
+		mr.CFrame = mr.CFrame:Lerp(look, 0.35)
+	end
+	if cfg.camLock then
+		local cam = workspace.CurrentCamera
+		if cam then cam.CFrame = CFrame.new(cam.CFrame.Position, st.er.Position) end
+	end
+
+	decide(m, view, now)
+	applyMove(m, st, now)
+end
+
+----------------------------------------------------------------------
+-- remote tools: known JJS moves (from Cobalt logs) + a test button
+----------------------------------------------------------------------
+local function RE(service, remote)
+	return { "ReplicatedStorage", "Knit", "Knit", "Services", service, "RE", remote }
+end
+local A_FOE = { t = "foe", p = {} }                 -- the character we are fighting
+local A_NIL = { t = "nil" }
+local function A_V(v) return { t = "v", v = v } end
+local function A_MOVE(name) return { t = "mine", p = { "Moveset", name } } end -- my Moveset item
+
+-- { remote, arguments, release remote }  - taken from the Cobalt screenshots (Left/Right dash is a guess)
+local KNOWN = {
+	{ RE("BlockService", "Activated"), { A_FOE }, RE("BlockService", "Deactivated") },
+	{ RE("MovementService", "Dash"), { A_V("Back") } },
+	{ RE("MovementService", "Dash"), { A_V("Front") } },
+	{ RE("MovementService", "Dash"), { A_V("Left") } },
+	{ RE("MovementService", "Dash"), { A_V("Right") } },
+	{ RE("GojoService", "Ultimate"), {} },
+	{ RE("GojoService", "RightActivated"), { A_FOE } },
+	{ RE("GojoService", "Chase"), { A_V(false), A_V("Front"), A_NIL } },
+	{ RE("TwofoldKickService", "Activated"), { A_MOVE("Twofold Kick"), A_FOE } },
+	{ RE("RapidPunchesService", "Activated"), { A_MOVE("Rapid Punches"), A_FOE } },
+	{ RE("LapseBlueService", "Activated"), { A_MOVE("Lapse Blue"), A_FOE } },
+	{ RE("ReversalRedService", "Activated"), { A_MOVE("Reversal Red"), A_FOE } },
+}
+
+local function addKnown()
+	local name = cfg.playAs ~= "" and cfg.playAs or myChar.name
+	local m = getMind(name, true)
+	local added = 0
+	for _, k in ipairs(KNOWN) do
+		local path, args, rel = k[1], k[2], k[3]
+		local n = #args
+		local act = makeKey(path, args, n)
+		if not m.rem[act] then
+			m.rem[act] = { p = path, n = n, a = args, rel = rel and { p = rel, n = 0, a = {} } or nil }
+			local s = getAct(m, act)
+			s.n = math.max(s.n, 2)
+			if rel and s.holdN == 0 then s.holdSum, s.holdN = 0.7, 1 end
+			added = added + 1
+		end
+	end
+	log(string.format("Added %d known moves to '%s'", added, name))
+end
+
+-- fires every learned remote move once (1.3s apart) at the nearest target, the same way the AI does
+local function testFire()
+	local name = cfg.playAs ~= "" and cfg.playAs or myChar.name
+	local m = Brain.minds[name]
+	local list = {}
+	if m then
+		for act in pairs(m.rem) do list[#list + 1] = act end
+	end
+	table.sort(list)
+	if #list == 0 then
+		log("Test: no remote moves for '" .. name .. "' - record some, or press 'Add known moves'")
+		return
+	end
+	if bot.testing then return end
+	bot.testing = true
+	task.spawn(function()
+		pcall(function()
+			local tgt = getTargets()[1]
+			bot.target = tgt
+			log(string.format("Test: firing %d moves at %s (replay: %s)", #list, tgt and tgt.name or "no target", cfg.replay))
+			for _, act in ipairs(list) do
+				local ok, why = pressAction(m, act, holdOf(m, act))
+				log(string.format("Test %s: %s", act, ok and "sent" or tostring(why)))
+				task.wait(1.3)
+			end
+		end)
+		bot.testing = false
+	end)
+end
+
+----------------------------------------------------------------------
+-- save / load
+----------------------------------------------------------------------
+local function profilePath(name)
+	local clean = tostring(name):gsub("[^%w_%-]", "_")
+	return DIR .. "/" .. clean .. ".json"
+end
+
+local function saveBrain(name)
+	if not (writefile and makefolder and isfolder) then log("Your executor has no writefile - can't save") return false end
+	pcall(function() if not isfolder(DIR) then makefolder(DIR) end end)
+	local p = profilePath(name)
+	local ok, err = pcall(function() writefile(p, HttpService:JSONEncode(Brain)) end)
+	log(ok and ("Saved " .. p) or ("Save failed: " .. tostring(err)))
+	if ok then rec.dirty = false end
+	return ok
+end
+
+local function loadBrain(name)
+	if not (readfile and isfile) then log("Your executor has no readfile - can't load") return false end
+	local p = profilePath(name)
+	if not isfile(p) then log("No profile at " .. p) return false end
+	local ok, data = pcall(function() return HttpService:JSONDecode(readfile(p)) end)
+	if not ok or type(data) ~= "table" then log("Load failed (bad file)") return false end
+	Brain = normalizeBrain(data)
+	bot.mindAt = -99
+	log(string.format("Loaded %s  (%d characters, %d foes)", p, countKeys(Brain.minds), countKeys(Brain.foes)))
+	return true
+end
+
+----------------------------------------------------------------------
+-- reports
+----------------------------------------------------------------------
+local function topThreat(foe)
+	local best, bh = nil, 0
+	for _, o in pairs(foe.opp) do
+		if o.hit > bh then best, bh = o, o.hit end
+	end
+	return best
+end
+
+local function brainReport()
+	local L = {}
+	local function add(s) L[#L + 1] = s end
+
+	add("CHARACTERS YOU PLAYED")
+	local rows = sortedKeys(Brain.minds, function(m) return m.samples end)
+	if #rows == 0 then add(" none yet - record a fight") end
+	for _, e in ipairs(rows) do
+		local m = Brain.minds[e[1]]
+		local tag = ""
+		if bot.on and bot.mindName == e[1] then
+			tag = "  <- AI using"
+		elseif (not bot.on) and myChar.name == e[1] then
+			tag = "  <- you now"
+		end
+		add(string.format(" %s: %dF %dW/%dL | %d skills (%d remote) | %d combos%s",
+			e[1], m.fights, m.wins, m.losses, countKeys(m.actions), countKeys(m.rem), countKeys(m.combos), tag))
+	end
+	add(string.format("Detected now: %s (%s)", myChar.name, myChar.src))
+	add(string.format("Record source: %s | remote hook: %s", cfg.source, hookState))
+	add("")
+
+	add("FOES IT KNOWS")
+	local foes = sortedKeys(Brain.foes, function(f) return f.encounters end)
+	if #foes == 0 then add(" none yet") end
+	for i, e in ipairs(foes) do
+		if i > 8 then break end
+		local f = Brain.foes[e[1]]
+		local t = topThreat(f)
+		local extra = t and string.format(" | worst: %s (%d/%d)", tostring(t.name), t.hit, t.seen) or ""
+		add(string.format(" %s: met %dx, %d moves seen%s", e[1], f.encounters, countKeys(f.opp), extra))
+	end
+	add("")
+
+	local m, mname
+	if bot.on and bot.mind then
+		m, mname = bot.mind, bot.mindName
+	else
+		m, mname = Brain.minds[myChar.name], myChar.name
+	end
+	if not m then
+		add("(no data for " .. tostring(mname) .. " yet)")
+		return table.concat(L, "\n")
+	end
+
+	add("== " .. mname .. " ==")
+	if m.range.n > 0 then add(string.format("Preferred range: %.1f studs", m.range.sum / m.range.n)) end
+	add("SKILLS (presses | avg dist | hold | cooldown)")
+	for i, e in ipairs(sortedKeys(m.actions, function(s) return s.n end)) do
+		if i > 8 then break end
+		local s = m.actions[e[1]]
+		local dist = s.distN > 0 and string.format("%.1f", s.distSum / s.distN) or "-"
+		add(string.format(" %s x%d | %s | %.2fs | %.1fs", e[1], s.n, dist, holdOf(m, e[1]), cdOf(m, e[1])))
+	end
+	add("TOP COMBOS")
+	local any = false
+	for i, e in ipairs(sortedKeys(m.combos, function(c) return c end)) do
+		if i > 6 then break end
+		any = true
+		add(string.format(" %s (x%d)", e[1], e[2]))
+	end
+	if not any then add(" none yet") end
+	add("ADAPTATION (learned shifts)")
+	local shifts = {}
+	for key, mm in pairs(m.mult) do
+		for a, v in pairs(mm) do
+			if v > 1.25 or v < 0.8 then shifts[#shifts + 1] = { key .. " " .. a, v } end
+		end
+	end
+	table.sort(shifts, function(a, b) return math.abs(math.log(a[2])) > math.abs(math.log(b[2])) end)
+	for i = 1, math.min(6, #shifts) do add(string.format(" [%s] x%.2f", shifts[i][1], shifts[i][2])) end
+	if #shifts == 0 then add(" nothing learned yet") end
+	return table.concat(L, "\n")
+end
+
+----------------------------------------------------------------------
+-- GUI
+----------------------------------------------------------------------
+local C = {
+	bg = Color3.fromRGB(20, 20, 26), panel = Color3.fromRGB(32, 32, 42),
+	accent = Color3.fromRGB(122, 92, 255), on = Color3.fromRGB(52, 160, 96),
+	off = Color3.fromRGB(64, 64, 78), text = Color3.fromRGB(235, 235, 245),
+	dim = Color3.fromRGB(160, 160, 180), bad = Color3.fromRGB(190, 64, 64),
+}
+
+local function new(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props or {}) do o[k] = v end
+	if parent then o.Parent = parent end
+	return o
+end
+local function corner(o, r) new("UICorner", { CornerRadius = UDim.new(0, r or 6) }, o) end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "JJSSparringAI_" .. tostring(math.random(1000, 9999))
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 999
+do
+	local targets = {}
+	if gethui then targets[#targets + 1] = function() return gethui() end end
+	targets[#targets + 1] = function() return game:GetService("CoreGui") end
+	targets[#targets + 1] = function() return LP:WaitForChild("PlayerGui") end
+	for _, get in ipairs(targets) do
+		local ok = pcall(function() gui.Parent = get() end)
+		if ok and gui.Parent then break end
+	end
+end
+
+local DEFAULT_SIZE = UDim2.fromOffset(270, 320)
+local win = new("Frame", {
+	Size = DEFAULT_SIZE, Position = UDim2.fromOffset(10, 60),
+	BackgroundColor3 = C.bg, BorderSizePixel = 0, Active = true,
+}, gui)
+corner(win, 8)
+
+local title = new("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 26), BackgroundColor3 = C.panel, BorderSizePixel = 0,
+	Text = "  JJS Sparring AI v3", TextColor3 = C.text, Font = Enum.Font.GothamBold,
+	TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+}, win)
+corner(title, 8)
+
+local body = new("Frame", {
+	Size = UDim2.new(1, 0, 1, -26), Position = UDim2.fromOffset(0, 26), BackgroundTransparency = 1,
+}, win)
+
+local function titleBtn(text, xOff, color, cb)
+	local b = new("TextButton", {
+		Size = UDim2.fromOffset(20, 18), Position = UDim2.new(1, xOff, 0.5, -9), BackgroundColor3 = color,
+		Text = text, TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 12, BorderSizePixel = 0,
+	}, title)
+	corner(b, 4)
+	b.MouseButton1Click:Connect(cb)
+	return b
+end
+
+-- resize grip
+local grip = new("TextButton", {
+	Size = UDim2.fromOffset(16, 16), Position = UDim2.new(1, -16, 1, -16), BackgroundColor3 = C.accent,
+	Text = "", BorderSizePixel = 0, ZIndex = 10, AutoButtonColor = false,
+}, win)
+corner(grip, 4)
+
+local dragging, dragStart, startPos
+local resizing, rStart, rSize
+title.InputBegan:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+		dragging, dragStart, startPos = true, i.Position, win.Position
+	end
+end)
+grip.InputBegan:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+		resizing, rStart, rSize = true, i.Position, win.AbsoluteSize
+	end
+end)
+conn(UIS.InputChanged:Connect(function(i)
+	local mv = (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch)
+	if not mv then return end
+	if dragging then
+		local d = i.Position - dragStart
+		win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+	elseif resizing then
+		local d = i.Position - rStart
+		win.Size = UDim2.fromOffset(clamp(rSize.X + d.X, 220, 560), clamp(rSize.Y + d.Y, 180, 640))
+	end
+end))
+conn(UIS.InputEnded:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+		dragging, resizing = false, false
+	end
+end))
+
+-- tabs
+local tabBar = new("Frame", { Size = UDim2.new(1, -10, 0, 22), Position = UDim2.fromOffset(5, 3), BackgroundTransparency = 1 }, body)
+new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, tabBar)
+local pageHost = new("Frame", { Size = UDim2.new(1, -10, 1, -30), Position = UDim2.fromOffset(5, 28), BackgroundTransparency = 1 }, body)
+
+local tabs, pages = {}, {}
+local function showTab(name)
+	for n, p in pairs(pages) do p.Visible = (n == name) end
+	for n, b in pairs(tabs) do b.BackgroundColor3 = (n == name) and C.accent or C.panel end
+end
+
+local function mkPage(name, order)
+	local b = new("TextButton", {
+		Size = UDim2.new(0.2, -3, 1, 0), BackgroundColor3 = C.panel, Text = name, TextColor3 = C.text,
+		Font = Enum.Font.GothamBold, TextSize = 10, BorderSizePixel = 0, LayoutOrder = order,
+	}, tabBar)
+	corner(b, 5)
+	local p = new("ScrollingFrame", {
+		Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 6,
+		ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.new(0, 0, 0, 0),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollingEnabled = true, Visible = false,
+	}, pageHost)
+	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, p)
+	new("UIPadding", { PaddingBottom = UDim.new(0, 22) }, p)
+	tabs[name], pages[name] = b, p
+	b.MouseButton1Click:Connect(function() showTab(name) end)
+	return p
+end
+
+local function add(page, class, props)
+	local n = (page:GetAttribute("n") or 0) + 1
+	page:SetAttribute("n", n)
+	props.LayoutOrder = n
+	return new(class, props, page)
+end
+
+local function wLabel(page, text)
+	return add(page, "TextLabel", {
+		Size = UDim2.new(1, -10, 0, 16), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+		Text = text, TextColor3 = C.dim, Font = Enum.Font.Code, TextSize = 11, TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+	})
+end
+
+local function wButton(page, text, cb, color)
+	local b = add(page, "TextButton", {
+		Size = UDim2.new(1, -10, 0, 26), BackgroundColor3 = color or C.accent, Text = text, TextColor3 = C.text,
+		Font = Enum.Font.GothamBold, TextSize = 11, BorderSizePixel = 0,
+	})
+	corner(b, 5)
+	b.MouseButton1Click:Connect(cb)
+	return b
+end
+
+local function wToggle(page, text, init, cb)
+	local state = init and true or false
+	local b = add(page, "TextButton", {
+		Size = UDim2.new(1, -10, 0, 26), BackgroundColor3 = C.off, Text = "", TextColor3 = C.text,
+		Font = Enum.Font.GothamBold, TextSize = 11, BorderSizePixel = 0,
+	})
+	corner(b, 5)
+	local api = {}
+	local function paint()
+		b.Text = text .. ":  " .. (state and "ON" or "OFF")
+		b.BackgroundColor3 = state and C.on or C.off
+	end
+	function api.set(v, silent)
+		state = v and true or false
+		paint()
+		if not silent then cb(state) end
+	end
+	function api.get() return state end
+	b.MouseButton1Click:Connect(function() api.set(not state) end)
+	paint()
+	return api
+end
+
+local function wStepper(page, text, minV, maxV, step, init, fmt, cb)
+	local v = init
+	local f = add(page, "Frame", { Size = UDim2.new(1, -10, 0, 26), BackgroundColor3 = C.panel, BorderSizePixel = 0 })
+	corner(f, 5)
+	new("TextLabel", {
+		Size = UDim2.new(1, -104, 1, 0), Position = UDim2.fromOffset(6, 0), BackgroundTransparency = 1,
+		Text = text, TextColor3 = C.text, Font = Enum.Font.Gotham, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left,
+	}, f)
+	local function sbtn(t, x)
+		local b = new("TextButton", {
+			Size = UDim2.fromOffset(24, 20), Position = UDim2.new(1, x, 0.5, -10), BackgroundColor3 = C.off,
+			Text = t, TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 13, BorderSizePixel = 0,
+		}, f)
+		corner(b, 4)
+		return b
+	end
+	local minus, plus = sbtn("-", -94), sbtn("+", -28)
+	local val = new("TextLabel", {
+		Size = UDim2.fromOffset(38, 20), Position = UDim2.new(1, -68, 0.5, -10), BackgroundTransparency = 1,
+		Text = fmt(v), TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 11,
+	}, f)
+	local function set(nv)
+		v = clamp(math.floor(nv * 100 + 0.5) / 100, minV, maxV)
+		val.Text = fmt(v)
+		cb(v)
+	end
+	minus.MouseButton1Click:Connect(function() set(v - step) end)
+	plus.MouseButton1Click:Connect(function() set(v + step) end)
+end
+
+local function wTextbox(page, placeholder, init, cb)
+	local t = add(page, "TextBox", {
+		Size = UDim2.new(1, -10, 0, 24), BackgroundColor3 = C.panel, Text = init or "", PlaceholderText = placeholder,
+		TextColor3 = C.text, PlaceholderColor3 = C.dim, Font = Enum.Font.Gotham, TextSize = 11,
+		ClearTextOnFocus = false, BorderSizePixel = 0,
+	})
+	corner(t, 5)
+	t.FocusLost:Connect(function() cb(t.Text) end)
+	return t
+end
+
+local function pct(v) return tostring(math.floor(v)) .. "%" end
+local function num(v) return tostring(math.floor(v)) end
+
+-- forward-declared widgets so the logic can sync them
+local botToggle, recToggle
+
+local function setBot(on)
+	if on == bot.on then return end
+	if on and rec.on then
+		rec.on = false
+		rq = {}
+		if recToggle then recToggle.set(false, true) end
+		log("Recording stopped (AI started)")
+	end
+	bot.on = on
+	if on then
+		bot.nextAct, bot.depth, bot.pending, bot.atkSince, bot.target, bot.mindAt = nil, 0, {}, nil, nil, -99
+		bot.held, bot.info = {}, {}
+		log("AI Fighter ON (replay: " .. cfg.replay .. ")")
+	else
+		releaseAll()
+		bot.nextAct, bot.status = nil, "off"
+		local mh = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+		if mh then mh.AutoRotate = true mh:Move(Vector3.zero, false) end
+		log("AI Fighter OFF")
+	end
+	if botToggle then botToggle.set(on, true) end
+end
+
+local function setRec(on)
+	if on and bot.on then
+		log("Turn the AI off before recording")
+		if recToggle then recToggle.set(false, true) end
+		return
+	end
+	rec.on = on
+	rq = {}
+	if on then
+		rec.prevAct, rec.chain, rec.pendingActs, rec.downAt = nil, {}, {}, {}
+		rec.downAct, rec.lastTouch = {}, nil
+		log("Recording ON as " .. myChar.name .. " (" .. (cfg.source == "remote" and "remote events" or "keys + mouse") .. ")")
+		if cfg.source == "remote" and hookState ~= "ok" then
+			log("Remote hook problem: " .. hookState)
+		end
+	else
+		commitChain()
+		log("Recording OFF")
+	end
+end
+
+local function setCharName(t)
+	t = t:match("^%s*(.-)%s*$")
+	if t ~= "" and myChar.name == "Unknown" and Brain.minds.Unknown and not Brain.minds[t] then
+		Brain.minds[t] = Brain.minds.Unknown
+		Brain.minds.Unknown = nil
+		log("Renamed 'Unknown' data to " .. t)
+	end
+	cfg.charName = t
+	refreshMyChar()
+	log("My character: " .. (t == "" and "auto-detect" or t))
+end
+
+-- pages
+local pFight = mkPage("Fight", 1)
+local pTgt = mkPage("Target", 2)
+local pRec = mkPage("Record", 3)
+local pBrain = mkPage("Brain", 4)
+local pLog = mkPage("Log", 5)
+
+-- Fight
+local statusLbl = wLabel(pFight, "...")
+botToggle = wToggle(pFight, "AI Fighter (RightCtrl)", false, setBot)
+local function replayText() return "Replay: " .. (cfg.replay == "touch" and "Touch taps (experimental)" or "Remote events") end
+local repBtn
+repBtn = wButton(pFight, replayText(), function()
+	cfg.replay = (cfg.replay == "remote") and "touch" or "remote"
+	repBtn.Text = replayText()
+end, C.off)
+wStepper(pFight, "Aggression", 0, 10, 1, cfg.aggr, num, function(v) cfg.aggr = v end)
+wStepper(pFight, "Reaction (ms)", 80, 500, 20, cfg.reaction, num, function(v) cfg.reaction = v end)
+wStepper(pFight, "Humanize jitter", 0, 60, 5, cfg.humanize, pct, function(v) cfg.humanize = v end)
+wStepper(pFight, "Exploration", 0, 20, 1, cfg.explore, pct, function(v) cfg.explore = v end)
+wStepper(pFight, "Learning rate", 5, 50, 5, cfg.learnRate, pct, function(v) cfg.learnRate = v end)
+wToggle(pFight, "Learn while fighting", cfg.learn, function(v) cfg.learn = v end)
+wToggle(pFight, "Camera locks on target", cfg.camLock, function(v) cfg.camLock = v end)
+
+-- Target
+wToggle(pTgt, "Fight players", cfg.fightPlayers, function(v) cfg.fightPlayers = v end)
+wToggle(pTgt, "Fight NPCs / dummies", cfg.fightNpcs, function(v) cfg.fightNpcs = v end)
+wLabel(pTgt, "Name filter (comma list, blank = all):")
+wTextbox(pTgt, "e.g. dummy, bob", "", function(t)
+	cfg.target = t
+	log("Name filter: " .. (t == "" and "none" or t))
+end)
+local modeBtn
+modeBtn = wButton(pTgt, "Target mode: " .. MODES[cfg.targetMode], function()
+	cfg.targetMode = cfg.targetMode % #MODES + 1
+	modeBtn.Text = "Target mode: " .. MODES[cfg.targetMode]
+end, C.off)
+wStepper(pTgt, "Acquire range", 30, 500, 10, cfg.acquire, num, function(v) cfg.acquire = v end)
+local charLbl = wLabel(pTgt, "...")
+wTextbox(pTgt, "my character (blank = auto)", "", setCharName)
+local playBtn
+playBtn = wButton(pTgt, "Play as: Auto", function()
+	local names = { "" }
+	for _, e in ipairs(sortedKeys(Brain.minds, function(m) return m.samples end)) do names[#names + 1] = e[1] end
+	local idx = 1
+	for i, n in ipairs(names) do
+		if n == cfg.playAs then idx = i end
+	end
+	cfg.playAs = names[idx % #names + 1]
+	playBtn.Text = "Play as: " .. (cfg.playAs == "" and "Auto" or cfg.playAs)
+end, C.off)
+local tgtLbl = wLabel(pTgt, "...")
+
+-- Record
+recToggle = wToggle(pRec, "Recording", false, setRec)
+local recLbl = wLabel(pRec, "...")
+local function srcText() return "Record source: " .. (cfg.source == "remote" and "Remote events (phone)" or "Keys + mouse (PC)") end
+local srcBtn
+srcBtn = wButton(pRec, srcText(), function()
+	if rec.on then log("Stop recording first") return end
+	cfg.source = (cfg.source == "remote") and "keys" or "remote"
+	srcBtn.Text = srcText()
+end, C.off)
+wLabel(pRec, "Remote hook: " .. hookState)
+wLabel(pRec, "Never record remotes whose name contains (comma list):")
+wTextbox(pRec, "camera,update,debug", cfg.ignore, function(t)
+	cfg.ignore = t
+	log("Ignore list: " .. (t == "" and "none" or t))
+end)
+wButton(pRec, "Add known moves (from Cobalt logs)", addKnown)
+wButton(pRec, "Test-fire my moves (see Log tab)", testFire)
+wLabel(pRec, "Profile name:")
+wTextbox(pRec, "profile name", cfg.profile, function(t) if t ~= "" then cfg.profile = t end end)
+wButton(pRec, "Save profile", function() saveBrain(cfg.profile) end, C.on)
+wButton(pRec, "Load profile (replaces current)", function() loadBrain(cfg.profile) end)
+wButton(pRec, "Copy profile JSON", function()
+	if setclipboard then
+		pcall(function() setclipboard(HttpService:JSONEncode(Brain)) end)
+		log("Profile JSON copied")
+	else
+		log("setclipboard not supported")
+	end
+end)
+wToggle(pRec, "Autosave while recording", cfg.autosave, function(v) cfg.autosave = v end)
+wButton(pRec, "Wipe brain (new empty profile)", function() Brain = newBrain() bot.mindAt = -99 log("Brain wiped") end, C.bad)
+
+-- Brain
+local brainLbl = wLabel(pBrain, "...")
+wButton(pBrain, "Reset learned adaptation only", function()
+	for _, m in pairs(Brain.minds) do m.mult = {} end
+	log("Adaptation reset")
+end, C.bad)
+
+-- Log
+local logLbl = wLabel(pLog, "...")
+wButton(pLog, "Clear log", function() logLines = {} end)
+
+local function unload()
+	pcall(function() setBot(false) end)
+	pcall(function() RunService:UnbindFromRenderStep("JJS_AI_BOT") end)
+	if HOOK then HOOK.fn = nil end
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	pcall(function() gui:Destroy() end)
+	genv.JJS_AI_UNLOAD = nil
+end
+genv.JJS_AI_UNLOAD = unload
+
+local collapsed, expandedSize = false, DEFAULT_SIZE
+titleBtn("x", -24, C.bad, unload)
+titleBtn("-", -48, C.off, function()
+	collapsed = not collapsed
+	body.Visible = not collapsed
+	grip.Visible = not collapsed
+	if collapsed then
+		expandedSize = win.Size
+		win.Size = UDim2.fromOffset(win.AbsoluteSize.X, 26)
+	else
+		win.Size = expandedSize
+	end
+end)
+showTab("Fight")
+
+----------------------------------------------------------------------
+-- wiring
+----------------------------------------------------------------------
+conn(UIS.InputBegan:Connect(function(input, gp)
+	if UIS:GetFocusedTextBox() then return end
+	local kc = input.KeyCode
+	if kc == Enum.KeyCode.RightControl then setBot(not bot.on) return end
+	if kc == Enum.KeyCode.RightShift then win.Visible = not win.Visible return end
+	if not rec.on or bot.on then return end
+	local t = input.UserInputType
+	if t == Enum.UserInputType.Touch then
+		-- phone: remember where the finger went down, the next remote call is that button
+		if cfg.source == "remote" then
+			rec.lastTouch = { x = input.Position.X, y = input.Position.Y, t = os.clock() }
+		end
+		return
+	end
+	if cfg.source ~= "keys" then return end
+	if gp and (t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.MouseButton2) then return end
+	local act = inputToAction(input)
+	if not act then return end
+	local now = os.clock()
+	rec.downAt[act] = now
+	recordPress(act, now)
+end))
+
+conn(UIS.InputEnded:Connect(function(input)
+	if not rec.on or bot.on or cfg.source ~= "keys" then return end
+	local act = inputToAction(input)
+	local t0 = act and rec.downAt[act]
+	if t0 then
+		local h = os.clock() - t0
+		if h > 0 and h < 5 then
+			local s = getAct(recMind(), act)
+			s.holdSum, s.holdN = s.holdSum + h, s.holdN + 1
+		end
+		rec.downAt[act] = nil
+	end
+end))
+
+conn(LP.CharacterAdded:Connect(function()
+	releaseAll()
+	bot.nextAct, bot.pending, bot.atkSince = nil, {}, nil
+end))
+
+-- bot runs after the default control module so our Move() wins
+pcall(function() RunService:UnbindFromRenderStep("JJS_AI_BOT") end)
+RunService:BindToRenderStep("JJS_AI_BOT", Enum.RenderPriority.Camera.Value + 1, function(dt)
+	if not bot.on then return end
+	local ok, err = pcall(botStep, dt, os.clock())
+	if not ok and tostring(err) ~= bot.lastErr then
+		bot.lastErr = tostring(err)
+		log("bot error: " .. bot.lastErr)
+	end
+end)
+
+local acc = { fp = 0, ident = 0, ui = 0 }
+local lastRecErr = ""
+conn(RunService.Heartbeat:Connect(function(dt)
+	local now = os.clock()
+
+	-- keep my own moveset fingerprint + character guess fresh
+	acc.fp = acc.fp + dt
+	if acc.fp >= 0.2 then
+		acc.fp = 0
+		pcall(function()
+			local ch = LP.Character
+			local mh = ch and ch:FindFirstChildOfClass("Humanoid")
+			if mh then
+				local id = scanAnim(mh)
+				if id then observe(ch, id) end
+			end
+		end)
+	end
+	acc.ident = acc.ident + dt
+	if acc.ident >= 1 then
+		acc.ident = 0
+		pcall(refreshMyChar)
+	end
+
+	if rec.on and not bot.on then
+		-- remote calls heard by the hook since the last frame
+		if #rq > 0 then
+			local q = rq
+			rq = {}
+			for _, item in ipairs(q) do
+				local ok, err = pcall(ingestRemote, item)
+				if not ok and tostring(err) ~= lastRecErr then
+					lastRecErr = tostring(err)
+					log("remote error: " .. lastRecErr)
+				end
+			end
+		end
+		rec.acc = rec.acc + dt
+		if rec.acc >= TICK then
+			rec.acc = rec.acc - TICK
+			local ok, err = pcall(recorderTick, now)
+			if not ok and tostring(err) ~= lastRecErr then
+				lastRecErr = tostring(err)
+				log("recorder error: " .. lastRecErr)
+			end
+		end
+		rec.saveAcc = rec.saveAcc + dt
+		if cfg.autosave and rec.dirty and rec.saveAcc >= 45 then
+			rec.saveAcc = 0
+			saveBrain(cfg.profile)
+		end
+	end
+
+	acc.ui = acc.ui + dt
+	if acc.ui >= 0.4 then
+		acc.ui = 0
+		local st, view = bot.st, bot.view
+		local lines = {}
+		lines[#lines + 1] = string.format("AI: %s (%s) | replay: %s", bot.on and "ON" or "OFF", bot.status, cfg.replay)
+		lines[#lines + 1] = string.format("Me: %s | AI uses: %s", myChar.name, bot.on and bot.mindName or "-")
+		if bot.mindNote and bot.on then lines[#lines + 1] = "! " .. bot.mindNote end
+		if bot.on and st then
+			lines[#lines + 1] = string.format("Target: %s | near: %d", st.entity and st.entity.name or "?", st.crowd)
+			lines[#lines + 1] = string.format("Dist %.1f | You %d%% | Foe %d%%", st.dist, math.floor(st.myHp * 100), math.floor(st.enHp * 100))
+			local v = view or st
+			lines[#lines + 1] = string.format("Threat: %s%s | Move: %s", v.es, v.animName and (" '" .. v.animName .. "'") or "", bot.intent)
+			lines[#lines + 1] = string.format("Last: %s (%.1fs ago) | fired %d", bot.lastAct, now - bot.lastActT, bot.fired)
+		end
+		statusLbl.Text = table.concat(lines, "\n")
+
+		if pages.Target.Visible then
+			charLbl.Text = string.format("Detected: %s (%s)", myChar.name, myChar.src)
+			local list = getTargets()
+			local rows = {}
+			for i = 1, math.min(6, #list) do
+				local e = list[i]
+				rows[#rows + 1] = string.format("%s%s %.0fst %d%%", e.player and "" or "[npc] ", e.name, e.dist,
+					math.floor(e.hum.Health / math.max(e.hum.MaxHealth, 1) * 100))
+			end
+			tgtLbl.Text = "Nearby targets: " .. #list .. (#rows > 0 and ("\n" .. table.concat(rows, "\n")) or "")
+		end
+
+		if pages.Record.Visible then
+			local m = Brain.minds[myChar.name]
+			recLbl.Text = string.format("%s\nCharacter: %s\nInputs this session: %d\nSamples (this char): %d | remote moves: %d\n%s",
+				rec.on and "REC  (fight something in range)" or "Not recording",
+				myChar.name, rec.events, m and m.samples or 0, m and countKeys(m.rem) or 0,
+				rec.fighting and "Enemy in range: yes" or "Enemy in range: no")
+		end
+
+		if pages.Brain.Visible then brainLbl.Text = brainReport() end
+		if pages.Log.Visible then
+			local from = math.max(1, #logLines - 24)
+			logLbl.Text = table.concat(logLines, "\n", from, #logLines)
+		end
+	end
+end))
+
+log("Ready (" .. (IS_MOBILE and "phone" or "PC") .. "). Record a fight with your buttons, then turn the AI on. Remote hook: " .. hookState)
